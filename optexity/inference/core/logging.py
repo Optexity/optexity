@@ -95,6 +95,39 @@ def create_tar_in_memory(
     return tar_bytes
 
 
+def _rewind_upload(payload) -> None:
+    """Put a file-like upload back at the start so a retry sends the full body.
+
+    httpx reads a ``BytesIO`` while sending. A connection reset after that
+    leaves the buffer at the end, and the next attempt would upload nothing.
+    """
+    if isinstance(payload, tuple) and len(payload) >= 2:
+        inner = payload[1]
+        if isinstance(inner, tuple):
+            _rewind_upload(inner)
+            return
+        fileobj = inner
+    else:
+        fileobj = payload
+    if hasattr(fileobj, "seek"):
+        fileobj.seek(0)
+
+
+def _rewind_request_body(kwargs: dict) -> None:
+    content = kwargs.get("content")
+    if hasattr(content, "seek"):
+        content.seek(0)
+    files = kwargs.get("files")
+    if isinstance(files, dict):
+        payloads = files.values()
+    elif isinstance(files, (list, tuple)):
+        payloads = files
+    else:
+        return
+    for payload in payloads:
+        _rewind_upload(payload)
+
+
 async def _post_server(
     label: str,
     url: str,
@@ -114,6 +147,7 @@ async def _post_server(
     attempt = 0
     while True:
         attempt += 1
+        _rewind_request_body(kwargs)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(url, headers=headers, **kwargs)
