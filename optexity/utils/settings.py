@@ -16,8 +16,11 @@ class Settings(LLMSettings):
     UPDATE_EXAMPLE_ENDPOINT: str = "api/v1/update_example"
     START_TASK_ENDPOINT: str = "api/v1/start_task"
     COMPLETE_TASK_ENDPOINT: str = "api/v1/complete_task"
-    # Attempts for the terminal-status callback (5xx / transport only).
-    COMPLETE_TASK_MAX_ATTEMPTS: int = 3
+    # How long a worker keeps retrying a bridge callback after a connection
+    # error or 5xx. Covers a bridge restart. 4xx is not retried.
+    # initiate_callback is the exception: one attempt, so a lost response
+    # cannot send the customer webhook twice.
+    SERVER_CALLBACK_RETRY_SECONDS: float = 30.0
     SAVE_OUTPUT_DATA_ENDPOINT: str = "api/v1/save_output_data"
     REQUEST_DOWNLOAD_UPLOAD_URLS_ENDPOINT: str = "api/v1/request_download_upload_urls"
     CONFIRM_DOWNLOADS_ENDPOINT: str = "api/v1/confirm_downloads"
