@@ -95,6 +95,90 @@ def create_tar_in_memory(
     return tar_bytes
 
 
+def _rewind_upload(payload) -> None:
+    """Put a file-like upload back at the start so a retry sends the full body.
+
+    httpx reads a ``BytesIO`` while sending. A connection reset after that
+    leaves the buffer at the end, and the next attempt would upload nothing.
+    """
+    if isinstance(payload, tuple) and len(payload) >= 2:
+        inner = payload[1]
+        if isinstance(inner, tuple):
+            _rewind_upload(inner)
+            return
+        fileobj = inner
+    else:
+        fileobj = payload
+    if hasattr(fileobj, "seek"):
+        fileobj.seek(0)
+
+
+def _rewind_request_body(kwargs: dict) -> None:
+    content = kwargs.get("content")
+    if hasattr(content, "seek"):
+        content.seek(0)
+    files = kwargs.get("files")
+    if isinstance(files, dict):
+        payloads = files.values()
+    elif isinstance(files, (list, tuple)):
+        payloads = files
+    else:
+        return
+    for payload in payloads:
+        _rewind_upload(payload)
+
+
+async def _post_server(
+    label: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: httpx.Timeout | float = 30.0,
+    **kwargs,
+) -> httpx.Response:
+    """POST to the bridge, retrying connection errors and 5xx for
+    ``SERVER_CALLBACK_RETRY_SECONDS``.
+
+    A refused connection fails immediately, so the waits between attempts are
+    what cover the few seconds the bridge is down. 4xx is raised at once.
+    """
+    deadline = time.monotonic() + settings.SERVER_CALLBACK_RETRY_SECONDS
+    delay = 1.0
+    attempt = 0
+    while True:
+        attempt += 1
+        _rewind_request_body(kwargs)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(url, headers=headers, **kwargs)
+            if response.status_code < 500:
+                response.raise_for_status()
+                return response
+            last_error: Exception = httpx.HTTPStatusError(
+                f"HTTP {response.status_code}",
+                request=response.request,
+                response=response,
+            )
+        except httpx.HTTPStatusError:
+            raise
+        except httpx.TransportError as exc:
+            last_error = exc
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise last_error
+        sleep_for = min(delay, remaining)
+        logger.warning(
+            "%s attempt %d failed (%s); retrying in %.0fs",
+            label,
+            attempt,
+            last_error,
+            sleep_for,
+        )
+        await asyncio.sleep(sleep_for)
+        delay = min(delay * 2, 8.0)
+
+
 async def start_task_in_server(task: Task):
     try:
         task.started_at = datetime.now(timezone.utc)
@@ -108,15 +192,13 @@ async def start_task_in_server(task: Task):
         }
         if task.allocated_at:
             body["allocated_at"] = task.allocated_at.isoformat()
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                url,
-                headers=headers,
-                json=body,
-            )
-
-            response.raise_for_status()
-            return response.json()
+        response = await _post_server(
+            f"start_task {task.task_id}",
+            url,
+            headers=headers,
+            json=body,
+        )
+        return response.json()
     except httpx.HTTPStatusError as e:
         raise ValueError(
             f"Failed to start task in server: {e.response.status_code} - {e.response.text}"
@@ -131,7 +213,8 @@ async def complete_task_in_server(
     child_process_id: int,
     unique_child_arn: str | None = None,
 ) -> dict | None:
-    """Report the task's terminal status. Retries 5xx / transport failures.
+    """Report the task's terminal status. Retries 5xx / transport failures
+    for ``SERVER_CALLBACK_RETRY_SECONDS``.
 
     This callback is the only thing that writes the task's terminal row, so
     dropping it on a transient server error leaves the task stuck in "running".
@@ -155,32 +238,22 @@ async def complete_task_in_server(
     if token_usage:
         body["token_usage"] = token_usage.model_dump()
 
-    attempts = settings.COMPLETE_TASK_MAX_ATTEMPTS
-    last_error = "unknown error"
-    for attempt in range(attempts):
-        if attempt:
-            await asyncio.sleep(2 ** (attempt - 1))
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(url, headers=headers, json=body)
-                if response.status_code < 500:
-                    # 4xx will not pass on a retry either.
-                    response.raise_for_status()
-                    return response.json()
-                last_error = f"{response.status_code} - {response.text}"
-        except httpx.HTTPStatusError as e:
-            logger.error(
-                f"Failed to complete task in server: {e.response.status_code} - {e.response.text}"
-            )
-            return None
-        except Exception as e:
-            last_error = f"{type(e).__name__}: {e}"
-        logger.warning(
-            f"Failed to complete task in server (attempt {attempt + 1}/{attempts}): "
-            f"{last_error}"
+    try:
+        response = await _post_server(
+            f"complete_task {task.task_id}",
+            url,
+            headers=headers,
+            json=body,
         )
-    logger.error(f"Failed to complete task in server after {attempts} attempts")
-    return None
+        return response.json()
+    except httpx.HTTPStatusError as e:
+        logger.error(
+            f"Failed to complete task in server: {e.response.status_code} - {e.response.text}"
+        )
+        return None
+    except Exception as e:
+        logger.error(f"Failed to complete task in server: {e}")
+        return None
 
 
 async def save_output_data_in_server(task: Task, memory: Memory):
@@ -215,15 +288,13 @@ async def save_output_data_in_server(task: Task, memory: Memory):
         if len(for_loop_status) > 0:
             body["for_loop_status"] = for_loop_status
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                url,
-                headers=headers,
-                json=body,
-            )
-
-            response.raise_for_status()
-            return response.json()
+        response = await _post_server(
+            f"save_output_data {task.task_id}",
+            url,
+            headers=headers,
+            json=body,
+        )
+        return response.json()
     except httpx.HTTPStatusError as e:
         logger.error(
             f"Failed to save output data in server: {e.response.status_code} - {e.response.text}"
@@ -273,19 +344,18 @@ async def save_downloads_in_server(task: Task, memory: Memory):
         request_urls_url = urljoin(
             settings.SERVER_URL, settings.REQUEST_DOWNLOAD_UPLOAD_URLS_ENDPOINT
         )
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                request_urls_url,
-                headers=headers,
-                json={
-                    "task_id": task.task_id,
-                    "filenames": [filename for filename, _ in files],
-                },
-            )
-            response.raise_for_status()
-            uploads_by_filename = {
-                upload["filename"]: upload for upload in response.json()["uploads"]
-            }
+        response = await _post_server(
+            f"request_download_upload_urls {task.task_id}",
+            request_urls_url,
+            headers=headers,
+            json={
+                "task_id": task.task_id,
+                "filenames": [filename for filename, _ in files],
+            },
+        )
+        uploads_by_filename = {
+            upload["filename"]: upload for upload in response.json()["uploads"]
+        }
 
         upload_start = time.monotonic()
         logger.info(
@@ -369,20 +439,19 @@ async def save_downloads_in_server(task: Task, memory: Memory):
             confirm_payload["downloads_metadata"] = downloads_metadata
 
         confirm_url = urljoin(settings.SERVER_URL, settings.CONFIRM_DOWNLOADS_ENDPOINT)
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                confirm_url,
-                headers=headers,
-                json=confirm_payload,
-            )
-            response.raise_for_status()
-            response_json = response.json()
-            logger.info(
-                f"[save_downloads_in_server] task={task.task_id} "
-                f"upload succeeded in {time.monotonic() - upload_start:.2f}s, "
-                f"status={response.status_code}, response={response_json}"
-            )
-            return response_json
+        response = await _post_server(
+            f"confirm_downloads {task.task_id}",
+            confirm_url,
+            headers=headers,
+            json=confirm_payload,
+        )
+        response_json = response.json()
+        logger.info(
+            f"[save_downloads_in_server] task={task.task_id} "
+            f"upload succeeded in {time.monotonic() - upload_start:.2f}s, "
+            f"status={response.status_code}, response={response_json}"
+        )
+        return response_json
     except httpx.HTTPStatusError as e:
         elapsed = time.monotonic() - upload_start if upload_start is not None else None
         logger.error(
@@ -425,18 +494,21 @@ async def save_trajectory_in_server(task: Task):
             )
         }
         upload_start = time.monotonic()
-        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT) as client:
-
-            response = await client.post(url, headers=headers, data=data, files=files)
-
-            response.raise_for_status()
-            response_json = response.json()
-            logger.info(
-                f"[save_trajectory_in_server] task={task.task_id} "
-                f"upload succeeded in {time.monotonic() - upload_start:.2f}s, "
-                f"status={response.status_code}"
-            )
-            return response_json
+        response = await _post_server(
+            f"save_trajectory {task.task_id}",
+            url,
+            headers=headers,
+            timeout=UPLOAD_TIMEOUT,
+            data=data,
+            files=files,
+        )
+        response_json = response.json()
+        logger.info(
+            f"[save_trajectory_in_server] task={task.task_id} "
+            f"upload succeeded in {time.monotonic() - upload_start:.2f}s, "
+            f"status={response.status_code}"
+        )
+        return response_json
     except httpx.HTTPStatusError as e:
         elapsed = time.monotonic() - upload_start if upload_start is not None else None
         logger.error(
