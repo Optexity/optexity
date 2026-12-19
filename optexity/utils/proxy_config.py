@@ -8,10 +8,17 @@ other fields broadcast a single value across all URLs, or align by index.
 
 from __future__ import annotations
 
+import logging
 import random
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Literal
+from urllib.parse import urljoin
+
+import httpx
+
+logger = logging.getLogger(__name__)
 
 ProxyProvider = Literal["oxylabs", "brightdata", "other"]
 
@@ -96,6 +103,47 @@ class ProxyAssignment:
 PROXY_ASSIGNMENT: ContextVar[ProxyAssignment | None] = ContextVar(
     "proxy_assignment", default=None
 )
+
+
+def fetch_proxy_settings(settings: Any, timeout: float = 5.0) -> Any:
+    """Fetch live Fernet-encrypted proxy settings from opcloud on demand,
+    falling back to ``settings`` when unavailable."""
+    import json
+    import os
+
+    from cryptography.fernet import Fernet
+
+    server_url = getattr(settings, "SERVER_URL", None)
+    service_key = getattr(settings, "SERVICE_KEY", None) or os.environ.get(
+        "SERVICE_KEY"
+    )
+    fernet_key = getattr(settings, "FERNET_SECRET_KEY", None) or os.environ.get(
+        "FERNET_SECRET_KEY"
+    )
+    if not server_url or not service_key or not fernet_key:
+        return settings
+    try:
+        url = urljoin(server_url, "api/v1/get_proxy_config")
+        resp = httpx.get(url, headers={"x-service-key": service_key}, timeout=timeout)
+        resp.raise_for_status()
+        encrypted_data = resp.json().get("encrypted_data")
+        if not encrypted_data:
+            return settings
+        decrypted = Fernet(fernet_key.encode()).decrypt(encrypted_data.encode("ascii"))
+        data = json.loads(decrypted.decode("utf-8"))
+        return SimpleNamespace(
+            PROXY_URL=data.get("proxy_url"),
+            PROXY_USERNAME=data.get("proxy_username"),
+            PROXY_PASSWORD=data.get("proxy_password"),
+            PROXY_COUNTRY=data.get("proxy_country"),
+            PROXY_PROVIDER=data.get("proxy_provider"),
+        )
+    except Exception as e:
+        logger.warning(
+            "Failed to fetch live proxy config from opcloud, falling back to env: %s",
+            e,
+        )
+        return settings
 
 
 def pick_proxy(settings: Any, url: str | None = None) -> ProxyChoice | None:

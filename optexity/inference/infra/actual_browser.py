@@ -583,10 +583,13 @@ class ActualBrowser:
     def get_proxy_playwright(self) -> ProxySettings | None:
 
         if self.use_proxy:
-            from optexity.utils.proxy_config import pick_random_proxy
+            from optexity.utils.proxy_config import (
+                fetch_proxy_settings,
+                pick_random_proxy,
+            )
 
             if self._proxy_choice is None:
-                self._proxy_choice = pick_random_proxy(settings)
+                self._proxy_choice = pick_random_proxy(fetch_proxy_settings(settings))
             choice = self._proxy_choice
             if choice is None:
                 raise ValueError("PROXY_URL is not set")

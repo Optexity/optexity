@@ -19,6 +19,7 @@ dependencies = [
     "optexity-browser-use>=0.9.5",
 
     # web / infra
+    "cryptography",
     "fastapi",
     "httpx",
     "aiofiles",

@@ -192,9 +192,15 @@ async def setup_browser(task: Task, unique_child_arn: str, child_process_id: int
 
     if _global_actual_browser is None:
         logger.info("Starting new actual browser")
-        from optexity.utils.proxy_config import pick_proxy
+        from optexity.utils.proxy_config import fetch_proxy_settings, pick_proxy
 
-        proxy_choice = pick_proxy(settings, task.proxy_url) if task.use_proxy else None
+        proxy_choice = (
+            pick_proxy(
+                await asyncio.to_thread(fetch_proxy_settings, settings), task.proxy_url
+            )
+            if task.use_proxy
+            else None
+        )
         _global_actual_browser = ActualBrowser(
             channel=task.automation.browser_channel,
             unique_child_arn=unique_child_arn,
@@ -931,12 +937,17 @@ def get_app_with_endpoints(is_aws: bool, child_id: int, port: int = -1):
                 task_data = response_data["task"]
 
                 task = Task.model_validate_json(task_data)
-                if task.use_proxy and not (
-                    settings.PROXY_URL and settings.PROXY_URL.strip()
-                ):
-                    raise ValueError(
-                        "PROXY_URL is not set and is required when use_proxy is True"
+                if task.use_proxy:
+                    from optexity.utils.proxy_config import fetch_proxy_settings
+
+                    proxy_settings = await asyncio.to_thread(
+                        fetch_proxy_settings, settings
                     )
+                    proxy_url = getattr(proxy_settings, "PROXY_URL", None)
+                    if not (proxy_url and proxy_url.strip()):
+                        raise ValueError(
+                            "PROXY_URL is not set and is required when use_proxy is True"
+                        )
                 task.is_dedicated = inference_request.is_dedicated
                 task.allocated_at = datetime.now(timezone.utc)
                 _enqueue_task(task)
