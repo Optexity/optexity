@@ -195,7 +195,9 @@ async def setup_browser(task: Task, unique_child_arn: str, child_process_id: int
         from optexity.utils.proxy_config import fetch_proxy_settings, pick_proxy
 
         proxy_choice = (
-            pick_proxy(fetch_proxy_settings(settings), task.proxy_url)
+            pick_proxy(
+                await asyncio.to_thread(fetch_proxy_settings, settings), task.proxy_url
+            )
             if task.use_proxy
             else None
         )
@@ -938,9 +940,10 @@ def get_app_with_endpoints(is_aws: bool, child_id: int, port: int = -1):
                 if task.use_proxy:
                     from optexity.utils.proxy_config import fetch_proxy_settings
 
-                    proxy_url = getattr(
-                        fetch_proxy_settings(settings), "PROXY_URL", None
+                    proxy_settings = await asyncio.to_thread(
+                        fetch_proxy_settings, settings
                     )
+                    proxy_url = getattr(proxy_settings, "PROXY_URL", None)
                     if not (proxy_url and proxy_url.strip()):
                         raise ValueError(
                             "PROXY_URL is not set and is required when use_proxy is True"
