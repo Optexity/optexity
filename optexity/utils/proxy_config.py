@@ -106,16 +106,31 @@ PROXY_ASSIGNMENT: ContextVar[ProxyAssignment | None] = ContextVar(
 
 
 def fetch_proxy_settings(settings: Any, timeout: float = 5.0) -> Any:
-    """Fetch live proxy settings from opcloud on demand, falling back to ``settings``."""
+    """Fetch live Fernet-encrypted proxy settings from opcloud on demand,
+    falling back to ``settings`` when unavailable."""
+    import json
+    import os
+
+    from cryptography.fernet import Fernet
+
     server_url = getattr(settings, "SERVER_URL", None)
-    api_key = getattr(settings, "OPTEXITY_API_KEY", None)
-    if not server_url or not api_key:
+    service_key = getattr(settings, "SERVICE_KEY", None) or os.environ.get(
+        "SERVICE_KEY"
+    )
+    fernet_key = getattr(settings, "FERNET_SECRET_KEY", None) or os.environ.get(
+        "FERNET_SECRET_KEY"
+    )
+    if not server_url or not service_key or not fernet_key:
         return settings
     try:
         url = urljoin(server_url, "api/v1/get_proxy_config")
-        resp = httpx.get(url, headers={"x-api-key": api_key}, timeout=timeout)
+        resp = httpx.get(url, headers={"x-service-key": service_key}, timeout=timeout)
         resp.raise_for_status()
-        data = resp.json().get("data") or {}
+        encrypted_data = resp.json().get("encrypted_data")
+        if not encrypted_data:
+            return settings
+        decrypted = Fernet(fernet_key.encode()).decrypt(encrypted_data.encode("ascii"))
+        data = json.loads(decrypted.decode("utf-8"))
         return SimpleNamespace(
             PROXY_URL=data.get("proxy_url"),
             PROXY_USERNAME=data.get("proxy_username"),

@@ -35,6 +35,7 @@ class Settings(LLMSettings):
     FRONTEND_URL: str = "https://app.optexity.com"
 
     FERNET_SECRET_KEY: str | None = None  # required when using integration secrets
+    SERVICE_KEY: str | None = None
 
     OPTEXITY_API_KEY: str = Field(
         validation_alias=AliasChoices("OPTEXITY_API_KEY", "API_KEY")
