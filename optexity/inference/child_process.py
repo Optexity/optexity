@@ -935,12 +935,16 @@ def get_app_with_endpoints(is_aws: bool, child_id: int, port: int = -1):
                 task_data = response_data["task"]
 
                 task = Task.model_validate_json(task_data)
-                if task.use_proxy and not (
-                    settings.PROXY_URL and settings.PROXY_URL.strip()
-                ):
-                    raise ValueError(
-                        "PROXY_URL is not set and is required when use_proxy is True"
+                if task.use_proxy:
+                    from optexity.utils.proxy_config import fetch_proxy_settings
+
+                    proxy_url = getattr(
+                        fetch_proxy_settings(settings), "PROXY_URL", None
                     )
+                    if not (proxy_url and proxy_url.strip()):
+                        raise ValueError(
+                            "PROXY_URL is not set and is required when use_proxy is True"
+                        )
                 task.is_dedicated = inference_request.is_dedicated
                 task.allocated_at = datetime.now(timezone.utc)
                 _enqueue_task(task)
