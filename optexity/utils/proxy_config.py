@@ -8,10 +8,17 @@ other fields broadcast a single value across all URLs, or align by index.
 
 from __future__ import annotations
 
+import logging
 import random
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Literal
+from urllib.parse import urljoin
+
+import httpx
+
+logger = logging.getLogger(__name__)
 
 ProxyProvider = Literal["oxylabs", "brightdata", "other"]
 
@@ -96,6 +103,32 @@ class ProxyAssignment:
 PROXY_ASSIGNMENT: ContextVar[ProxyAssignment | None] = ContextVar(
     "proxy_assignment", default=None
 )
+
+
+def fetch_proxy_settings(settings: Any, timeout: float = 5.0) -> Any:
+    """Fetch live proxy settings from opcloud on demand, falling back to ``settings``."""
+    server_url = getattr(settings, "SERVER_URL", None)
+    api_key = getattr(settings, "OPTEXITY_API_KEY", None)
+    if not server_url or not api_key:
+        return settings
+    try:
+        url = urljoin(server_url, "api/v1/get_proxy_config")
+        resp = httpx.get(url, headers={"x-api-key": api_key}, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json().get("data") or {}
+        return SimpleNamespace(
+            PROXY_URL=data.get("proxy_url"),
+            PROXY_USERNAME=data.get("proxy_username"),
+            PROXY_PASSWORD=data.get("proxy_password"),
+            PROXY_COUNTRY=data.get("proxy_country"),
+            PROXY_PROVIDER=data.get("proxy_provider"),
+        )
+    except Exception as e:
+        logger.warning(
+            "Failed to fetch live proxy config from opcloud, falling back to env: %s",
+            e,
+        )
+        return settings
 
 
 def pick_proxy(settings: Any, url: str | None = None) -> ProxyChoice | None:

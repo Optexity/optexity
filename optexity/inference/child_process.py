@@ -192,9 +192,13 @@ async def setup_browser(task: Task, unique_child_arn: str, child_process_id: int
 
     if _global_actual_browser is None:
         logger.info("Starting new actual browser")
-        from optexity.utils.proxy_config import pick_proxy
+        from optexity.utils.proxy_config import fetch_proxy_settings, pick_proxy
 
-        proxy_choice = pick_proxy(settings, task.proxy_url) if task.use_proxy else None
+        proxy_choice = (
+            pick_proxy(fetch_proxy_settings(settings), task.proxy_url)
+            if task.use_proxy
+            else None
+        )
         _global_actual_browser = ActualBrowser(
             channel=task.automation.browser_channel,
             unique_child_arn=unique_child_arn,

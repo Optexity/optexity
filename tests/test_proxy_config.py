@@ -1,8 +1,10 @@
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from optexity.utils.proxy_config import (
     PROXY_ASSIGNMENT,
     ProxyAssignment,
+    fetch_proxy_settings,
     pick_proxy,
     pick_random_proxy,
 )
@@ -48,3 +50,50 @@ class TestPickRandomProxy:
             assert {pick_random_proxy(POOL).url for _ in range(200)} == {A, B, C}
         finally:
             PROXY_ASSIGNMENT.reset(token)
+
+
+class TestFetchProxySettings:
+    def test_fetches_live_config_with_service_key(self):
+        local = SimpleNamespace(
+            SERVER_URL="http://opcloud.internal:9000",
+            OPTEXITY_API_KEY="svc-token",
+            PROXY_URL=A,
+        )
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {
+            "success": True,
+            "data": {
+                "proxy_url": B,
+                "proxy_username": None,
+                "proxy_password": None,
+                "proxy_country": "US",
+                "proxy_provider": "other",
+            },
+        }
+        with patch(
+            "optexity.utils.proxy_config.httpx.get", return_value=fake_resp
+        ) as m:
+            fetched = fetch_proxy_settings(local)
+        m.assert_called_once_with(
+            "http://opcloud.internal:9000/api/v1/get_proxy_config",
+            headers={"x-api-key": "svc-token"},
+            timeout=5.0,
+        )
+        assert fetched.PROXY_URL == B
+        assert fetched.PROXY_COUNTRY == "US"
+        assert fetched.PROXY_PROVIDER == "other"
+
+    def test_falls_back_to_local_settings_on_error(self):
+        local = SimpleNamespace(
+            SERVER_URL="http://opcloud.internal:9000",
+            OPTEXITY_API_KEY="svc-token",
+            PROXY_URL=A,
+        )
+        with patch(
+            "optexity.utils.proxy_config.httpx.get", side_effect=RuntimeError("boom")
+        ):
+            assert fetch_proxy_settings(local) is local
+
+    def test_returns_local_settings_when_server_url_missing(self):
+        local = SimpleNamespace(SERVER_URL=None, OPTEXITY_API_KEY=None, PROXY_URL=A)
+        assert fetch_proxy_settings(local) is local
