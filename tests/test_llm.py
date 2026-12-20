@@ -187,6 +187,17 @@ def ok(text="hi"):
     return Reply(text=text, prompt_tokens=10, output_tokens=5)
 
 
+def test_reasoning_tokens_are_part_of_output(fake):
+    reply = Reply(text="hi", prompt_tokens=2743, output_tokens=164, thoughts_tokens=153)
+    fake({"gemini-3.5-flash-lite": [reply]})
+
+    usage = complete([], feature="t").usage
+
+    assert usage.output_tokens == 164
+    assert usage.thoughts_tokens == 153
+    assert usage.calculated_total_tokens == usage.total_tokens == 2907
+
+
 def test_rate_limit_goes_to_next_model_and_cools_down(fake):
     p = fake(
         {
