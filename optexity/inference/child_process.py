@@ -89,6 +89,71 @@ hitl_completed_tasks: set[str] = set()
 _child_fastapi_port: int = -1
 
 
+LITE_TASK_MEMORY_LOG_PREFIX = "lite_task_memory "
+# Tasks this (long-lived) lite worker has run, for the per-task memory line.
+_lite_tasks_done = 0
+
+
+def _rss_mb() -> float:
+    """Resident memory of this worker process, in MiB (0 if unavailable)."""
+    try:
+        return psutil.Process().memory_info().rss / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+def _peak_rss_mb() -> float:
+    """Highest resident memory this process has ever reached, in MiB
+    (0 if unavailable, e.g. on Windows, which has no ``resource`` module)."""
+    try:
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    except Exception:
+        return 0.0
+    # ru_maxrss is KiB on Linux, bytes on macOS.
+    return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
+
+
+def _track_system_info(memory: Memory) -> None:
+    """Append a container-memory snapshot; monitoring must never fail a task."""
+    try:
+        memory.update_system_info()
+    except Exception as e:
+        logger.debug(f"system info snapshot failed: {e}")
+
+
+def log_lite_task_memory(
+    task: Task, rss_start_mb: float, peak_start_mb: float, started: float
+) -> None:
+    """One JSON line per lite task so we can see which task types make the
+    long-lived worker's memory grow. Logs ids and numbers only, never task
+    inputs. Never raises."""
+    global _lite_tasks_done
+    _lite_tasks_done += 1
+    try:
+        rss_end_mb, peak_end_mb = _rss_mb(), _peak_rss_mb()
+        logger.info(
+            LITE_TASK_MEMORY_LOG_PREFIX
+            + json.dumps(
+                {
+                    "task_id": task.task_id,
+                    "endpoint": task.endpoint_name,
+                    "status": task.status,
+                    "duration_s": round(time.monotonic() - started, 1),
+                    "rss_start_mb": round(rss_start_mb),
+                    "rss_end_mb": round(rss_end_mb),
+                    "rss_delta_mb": round(rss_end_mb - rss_start_mb),
+                    "peak_mb": round(peak_end_mb),
+                    "peak_raised": peak_end_mb > peak_start_mb + 1,
+                    "tasks_done": _lite_tasks_done,
+                }
+            )
+        )
+    except Exception as e:  # monitoring must never fail a task
+        logger.debug(f"lite task memory log failed: {e}")
+
+
 def log_system_info(comment: str):
     logger.info("=" * 100 + "\n")
     logger.info(comment)
@@ -498,6 +563,7 @@ async def run_marketplace_function(
     # Lite tasks run one after another in this coroutine: reset after completion.
     proxy_token = PROXY_ASSIGNMENT.set(ProxyAssignment(task.proxy_url))
     started = time.monotonic()
+    rss_start_mb, peak_start_mb = _rss_mb(), _peak_rss_mb()
     try:
         try:
             logger.info(
@@ -521,6 +587,9 @@ async def run_marketplace_function(
 
             await start_task_in_server(task)
             memory = Memory(unique_child_arn=unique_child_arn)
+            # Container memory at start and end, saved to tasks.system_info
+            # like browser tasks do, so memory per task type is queryable in SQL.
+            _track_system_info(memory)
 
             params = inspect.signature(fn).parameters
             kwargs = {}
@@ -574,6 +643,7 @@ async def run_marketplace_function(
 
         task.completed_at = datetime.now(timezone.utc)
         if memory is not None:
+            _track_system_info(memory)
             await save_output_data_in_server(task, memory)
             await save_downloads_in_server(task, memory)
     finally:
@@ -585,6 +655,7 @@ async def run_marketplace_function(
         # The lite worker is long-lived, so without this every task's
         # downloads and logs stay on its disk after they have been uploaded.
         await delete_local_data(task)
+        log_lite_task_memory(task, rss_start_mb, peak_start_mb, started)
     try:
         completed = await complete_task_in_server(
             task,
