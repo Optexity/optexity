@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import gc
 import importlib
 import inspect
 import json
@@ -123,33 +124,79 @@ def _track_system_info(memory: Memory) -> None:
         logger.debug(f"system info snapshot failed: {e}")
 
 
+_malloc_trim_fn = None  # libc malloc_trim, loaded on first use; False = unavailable
+
+
+def _malloc_trim() -> bool | None:
+    """Ask glibc to hand freed heap pages back to the OS. True if it released
+    something, None where there is no glibc (macOS, musl)."""
+    global _malloc_trim_fn
+    if _malloc_trim_fn is None:
+        try:
+            import ctypes
+
+            _malloc_trim_fn = ctypes.CDLL("libc.so.6").malloc_trim
+        except Exception:
+            _malloc_trim_fn = False
+    if _malloc_trim_fn is False:
+        return None
+    return bool(_malloc_trim_fn(0))
+
+
+def free_lite_worker_memory() -> dict | None:
+    """After a lite task: full GC, then malloc_trim, so memory one big task
+    used goes back to the OS instead of staying with the long-lived worker.
+    Returns numbers for the per-task memory line, or None when turned off
+    (``LITE_FREE_MEMORY_AFTER_TASK``) or on any error. Never raises."""
+    if not settings.LITE_FREE_MEMORY_AFTER_TASK:
+        return None
+    try:
+        t0 = time.monotonic()
+        gc.collect()
+        trimmed = _malloc_trim()
+        return {
+            "rss_after_free_mb": round(_rss_mb()),
+            "free_ms": round((time.monotonic() - t0) * 1000),
+            "malloc_trim": trimmed,
+        }
+    except Exception as e:
+        logger.debug(f"freeing lite worker memory failed: {e}")
+        return None
+
+
 def log_lite_task_memory(
-    task: Task, rss_start_mb: float, peak_start_mb: float, started: float
+    task: Task,
+    rss_start_mb: float,
+    peak_start_mb: float,
+    started: float,
+    rss_end_mb: float | None = None,
+    freed: dict | None = None,
 ) -> None:
     """One JSON line per lite task so we can see which task types make the
-    long-lived worker's memory grow. Logs ids and numbers only, never task
-    inputs. Never raises."""
+    long-lived worker's memory grow, and how much freeing gives back. Logs
+    ids and numbers only, never task inputs. Never raises."""
     global _lite_tasks_done
     _lite_tasks_done += 1
     try:
-        rss_end_mb, peak_end_mb = _rss_mb(), _peak_rss_mb()
-        logger.info(
-            LITE_TASK_MEMORY_LOG_PREFIX
-            + json.dumps(
-                {
-                    "task_id": task.task_id,
-                    "endpoint": task.endpoint_name,
-                    "status": task.status,
-                    "duration_s": round(time.monotonic() - started, 1),
-                    "rss_start_mb": round(rss_start_mb),
-                    "rss_end_mb": round(rss_end_mb),
-                    "rss_delta_mb": round(rss_end_mb - rss_start_mb),
-                    "peak_mb": round(peak_end_mb),
-                    "peak_raised": peak_end_mb > peak_start_mb + 1,
-                    "tasks_done": _lite_tasks_done,
-                }
-            )
-        )
+        if rss_end_mb is None:
+            rss_end_mb = _rss_mb()
+        peak_end_mb = _peak_rss_mb()
+        line = {
+            "task_id": task.task_id,
+            "endpoint": task.endpoint_name,
+            "status": task.status,
+            "duration_s": round(time.monotonic() - started, 1),
+            "rss_start_mb": round(rss_start_mb),
+            "rss_end_mb": round(rss_end_mb),
+            "rss_delta_mb": round(rss_end_mb - rss_start_mb),
+            "peak_mb": round(peak_end_mb),
+            "peak_raised": peak_end_mb > peak_start_mb + 1,
+            "tasks_done": _lite_tasks_done,
+        }
+        if freed:
+            line.update(freed)
+            line["freed_mb"] = round(rss_end_mb - freed["rss_after_free_mb"])
+        logger.info(LITE_TASK_MEMORY_LOG_PREFIX + json.dumps(line))
     except Exception as e:  # monitoring must never fail a task
         logger.debug(f"lite task memory log failed: {e}")
 
@@ -550,13 +597,16 @@ def parse_marketplace_endpoint_name(endpoint_name: str) -> tuple[str, str] | Non
 
 async def run_marketplace_function(
     task: Task, unique_child_arn: str, child_process_id: int
-) -> None:
+) -> tuple[float, float, float]:
     """Call a single `optexity_private.portals.<portal>.methods` function
     directly, with no browser/node graph — for endpoint_name
     "marketplace/<portal>/<function_name>" run with is_browser false.
     Cookie-requiring functions get `processed_cookie_data` fetched from the DB
     here, never from the caller. The dispatched function must be `async def`
     and return `(success, message)`.
+
+    Returns (rss_start_mb, peak_start_mb, started) for the per-task memory
+    line, which the caller logs once the task's memory has been released.
     """
     memory: Memory | None = None
     file_handler = attach_task_log_file(task)
@@ -655,7 +705,6 @@ async def run_marketplace_function(
         # The lite worker is long-lived, so without this every task's
         # downloads and logs stay on its disk after they have been uploaded.
         await delete_local_data(task)
-        log_lite_task_memory(task, rss_start_mb, peak_start_mb, started)
     try:
         completed = await complete_task_in_server(
             task,
@@ -671,6 +720,7 @@ async def run_marketplace_function(
         logger.error(f"Failed to report task {task.task_id} completion: {fail_err}")
     finally:
         PROXY_ASSIGNMENT.reset(proxy_token)
+    return rss_start_mb, peak_start_mb, started
 
 
 async def task_processor():
@@ -692,7 +742,14 @@ async def task_processor():
                 task_running = True
                 last_task_start_time = datetime.now(timezone.utc)
                 current_task_timeout_minutes = task.max_timeout_in_minutes
-                await run_marketplace_function(task, unique_child_arn, child_process_id)
+                mem_start = await run_marketplace_function(
+                    task, unique_child_arn, child_process_id
+                )
+                # The task is already reported done: its Memory is gone, so
+                # what is left is what this worker keeps. Free it, then log.
+                rss_end_mb = _rss_mb()
+                freed = free_lite_worker_memory()
+                log_lite_task_memory(task, *mem_start, rss_end_mb, freed)
                 continue
 
             automation_error: str | None = None
