@@ -47,6 +47,10 @@ class Settings(LLMSettings):
     LOCAL_CALLBACK_URL: str | None = None
 
     USE_PLAYWRIGHT_BROWSER: bool = True
+    # Lite worker: after each task, run a full GC and ask glibc to return
+    # freed heap pages to the OS (malloc_trim), so one big task does not keep
+    # the long-lived worker's memory high for the rest of its life.
+    LITE_FREE_MEMORY_AFTER_TASK: bool = True
 
     PROXY_URL: str | None = None
     PROXY_USERNAME: str | None = None
