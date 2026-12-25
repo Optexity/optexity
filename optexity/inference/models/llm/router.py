@@ -63,7 +63,7 @@ def _usage(model: str, reply: Reply) -> TokenUsage:
         output_tokens=reply.output_tokens,
         thoughts_tokens=reply.thoughts_tokens,
         total_tokens=total,
-        calculated_total_tokens=total + reply.thoughts_tokens,
+        calculated_total_tokens=total,
         input_cost=input_cost,
         output_cost=output_cost,
         total_cost=input_cost + output_cost,
